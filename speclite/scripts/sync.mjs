@@ -4,6 +4,7 @@
 //      읽거나 고치는 순간, 그때의 결정과 남은 것이 컨텍스트에 들어온다.
 //   2) specs/INDEX.md : 사람이 보는 원장 — 남은 것 전부, 열린 스펙, 전체 목록.
 // 정본은 스펙 파일이다. 생성물은 지우고 다시 만들어도 같다.
+// 조용히 안 뜨게 될 것(묶이지 않은 스펙 · 닿는 곳의 없는 경로 · 읽지 않은 줄 · 덮어쓰지 않은 파일)은 막지 않고 출력으로 알리기만 한다.
 // 사용: node sync.mjs <프로젝트 루트>   |   node sync.mjs --selftest
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,7 +17,8 @@ const RULE_DIR = '.claude/rules/speclite';
 const slash = (p) => p.replace(/\\/g, '/');
 const isFile = (root, rel) => { try { return fs.statSync(path.join(root, rel)).isFile(); } catch { return false; } };
 
-// 루트 기준 상대 경로로 다듬는다('./a' 는 규칙에서 걸리지 않는다). 루트 밖을 가리키면 버린다 — 규칙은 루트 아래만 본다.
+// 루트 기준 상대 경로로 다듬는다('./a' 는 규칙에서 걸리지 않는다). 규칙은 루트 아래만 본다 — '../' 로 벗어나면 버린다.
+// 루트 아래를 가리키는 절대 경로는 상대 경로로 바꾸고, 그 밖의 절대 경로는 앞의 '/' 를 떼어 루트에서 시작해 적은 것('/src/a.py')으로 읽는다.
 function toRel(root, p) {
   let q = slash(p.trim());
   if (path.isAbsolute(q)) { const r = slash(path.relative(root, q)); q = r.startsWith('..') ? q.replace(/^\/+/, '') : r; }
@@ -47,21 +49,34 @@ function evidencePaths(root, text) {
   return hit;
 }
 
+// 표식처럼 보이는데 꼴이 달라 표식으로 읽히지 않는 줄. 고쳐 읽지 않는다(형식은 하나다) — 조용히 지나치지 않고 줄 번호로 알린다.
+function nearMiss(line, section) {
+  if (/^#{2,6}\s*(요구|결정)/.test(line)) return !/^## +(요구|결정)$/.test(line); // '## 결정 사항', '### 결정'
+  if (/^\s*[-*+]\s*\[\s?\]/.test(line)) return !/^- \[ \] [RA]\d+/.test(line); // 열린 체크박스인데 '- [ ] R1'·'- [ ] A1' 꼴이 아니다
+  if (/^\s*[-*+]\s*\**D\d+\s/.test(line)) return !(section === '결정' && /^- /.test(line)); // D 번호 줄이 '## 결정' 밖에 있다
+  // 백틱으로 감싼 `닿는 곳:`·`대체됨:`은 표식을 말하는 문장이다 — 후보로 보지 않는다.
+  if (/^\s*[-*+]?\s*\**닿는\s*곳\**\s*:/.test(line)) return !/^닿는 곳:/.test(line);
+  if (/^\s*[-*+]?\s*\**대체됨\**\s*:/.test(line)) return !(!section && /^대체됨:/.test(line)); // 첫 '## ' 뒤에 왔다
+  return false;
+}
+
 function parseSpec(root, file) {
   const lines = fs.readFileSync(path.join(root, 'specs', file), 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
-  const spec = { file, rel: `specs/${file}`, title: file, superseded: '', touched: [], decisions: [], open: [], openAc: 0 };
+  const spec = { file, rel: `specs/${file}`, title: file, superseded: '', touched: [], decisions: [], open: [], openAc: 0, unread: [] };
   let section = '';
   let tail = null; // 바로 앞 항목이 든 목록. 들여 쓴 다음 줄을 그 항목에 잇는다 — 한 항목은 세 줄까지 쓸 수 있다.
-  for (const raw of lines) {
+  for (const [n, raw] of lines.entries()) {
     const line = raw.trimEnd();
+    const heading = /^## /.test(line);
+    if (section === '요구' && !heading) continue; // 요구는 사용자가 쓴 원문이다 — 그 안의 줄을 표식으로 읽지 않는다.
+    if (nearMiss(line, section)) spec.unread.push(n + 1); // 알리기만 한다 — 그 줄을 어떻게 읽는지는 아래 그대로다.
     if (tail && /^\s+\S/.test(line) && !/^\s+- \[[ xX]\] /.test(line)) { tail[tail.length - 1] += ` ${line.trim().replace(/^- /, '')}`; continue; }
     tail = null;
-    if (/^## /.test(line)) section = line.slice(3).trim();
-    else if (section === '요구') continue; // 요구는 사용자가 쓴 원문이다 — 그 안의 줄을 표식으로 읽지 않는다.
+    if (heading) section = line.slice(3).trim();
     else if (/^# /.test(line) && spec.title === file) spec.title = line.slice(2).trim();
     else if (!section && /^대체됨:/.test(line)) spec.superseded = line.slice(line.indexOf(':') + 1).trim() || '→';
-    else if (/^닿는 곳:/.test(line)) {
-      spec.touched = [...new Set(line.slice(line.indexOf(':') + 1).split(',').map((s) => toRel(root, s.replace(/`/g, ''))).filter(Boolean))];
+    else if (/^닿는 곳:/.test(line)) { // 줄이 여럿이면 합친다 — 이어서 한 세션이 한 줄을 더 붙여도 앞 줄의 경로가 남는다.
+      spec.touched = [...new Set([...spec.touched, ...line.slice(line.indexOf(':') + 1).split(',').map((s) => toRel(root, s.replace(/`/g, ''))).filter(Boolean)])];
     } else if (/^- \[ \] R\d+/.test(line)) { spec.open.push(line.replace(/^- \[ \] /, '')); tail = spec.open; }
     else if (/^- \[ \] A\d+/.test(line)) spec.openAc += 1;
     else if (section === '결정' && /^- /.test(line)) { spec.decisions.push(line.slice(2)); tail = spec.decisions; }
@@ -105,8 +120,13 @@ function indexText(specs) {
   return out.join('\n');
 }
 
+// 내용이 같으면 쓰지 않는다(멱등). 생성 표식이 없는 파일은 사람이 둔 것이다 — 덮어쓰지 않고 null 을 돌려 알리게 한다.
 function writeIfChanged(file, text) {
-  if (fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text) return false;
+  if (fs.existsSync(file)) {
+    const old = fs.readFileSync(file, 'utf8');
+    if (old === text) return false;
+    if (old.trim() && !old.includes(MARK)) return null;
+  }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, text, 'utf8');
   return true;
@@ -114,32 +134,39 @@ function writeIfChanged(file, text) {
 
 export function sync(root) {
   const specDir = path.join(root, 'specs');
-  if (!fs.existsSync(specDir)) return { specs: 0, rules: 0, removed: 0, open: 0, unbound: [] };
-  const files = fs.readdirSync(specDir).filter((f) => f.endsWith('.md') && f !== 'INDEX.md').sort().reverse();
+  if (!fs.existsSync(specDir)) return { specs: 0, rules: 0, removed: 0, open: 0, unbound: [], missing: [], unread: [], kept: [] };
+  // specs/ 바로 아래의 파일만 읽는다 — '.md' 로 끝나는 디렉터리에 멈추지 않는다.
+  const files = fs.readdirSync(specDir).filter((f) => f.endsWith('.md') && f !== 'INDEX.md' && isFile(root, `specs/${f}`)).sort().reverse();
   const specs = files.map((f) => parseSpec(root, f));
   const ruleDir = path.join(root, RULE_DIR);
+  const live = (s) => (s.superseded ? 0 : s.decisions.length); // 규칙에 실을 결정 수. 대체된 스펙은 결정을 내린다.
   const keep = new Set();
+  const kept = []; // 같은 이름으로 사람이 둔 파일 — 쓰지 않고 알린다.
   for (const s of specs) {
-    const decisions = s.superseded ? 0 : s.decisions.length;
-    if (!s.paths.length || (!decisions && !s.open.length)) continue;
-    keep.add(s.file);
-    writeIfChanged(path.join(ruleDir, s.file), ruleText(s));
+    if (!s.paths.length || (!live(s) && !s.open.length)) continue;
+    if (writeIfChanged(path.join(ruleDir, s.file), ruleText(s)) === null) kept.push(`${RULE_DIR}/${s.file}`);
+    else keep.add(s.file);
   }
   let removed = 0; // 생성 표식이 있는 파일만 지운다 — 사람이 둔 규칙은 건드리지 않는다.
   if (fs.existsSync(ruleDir)) {
     for (const f of fs.readdirSync(ruleDir)) {
       const p = path.join(ruleDir, f);
-      if (!keep.has(f) && f.endsWith('.md') && fs.readFileSync(p, 'utf8').includes(MARK)) { fs.unlinkSync(p); removed += 1; }
+      if (!keep.has(f) && f.endsWith('.md') && isFile(root, `${RULE_DIR}/${f}`) && fs.readFileSync(p, 'utf8').includes(MARK)) { fs.unlinkSync(p); removed += 1; }
     }
   }
-  writeIfChanged(path.join(specDir, 'INDEX.md'), indexText(specs));
-  // 남은 것은 있는데 경로를 하나도 못 찾은 스펙 — 원장에만 있고 파일을 열어도 뜨지 않는다. 막지 않고 알리기만 한다.
-  const unbound = specs.filter((s) => s.open.length && !s.paths.length).map((s) => s.rel);
-  return { specs: specs.length, rules: keep.size, removed, open: specs.reduce((n, s) => n + s.open.length, 0), unbound };
+  if (writeIfChanged(path.join(specDir, 'INDEX.md'), indexText(specs)) === null) kept.push('specs/INDEX.md');
+  // 아래 셋은 조용히 안 뜨게 되는 경우다. 막지 않고 알리기만 한다.
+  // unbound: 실을 것은 있는데 경로를 하나도 못 찾은 스펙. 결정만 있는 스펙은 끝난 것만 본다 — 진행 중이면 닿는 곳이 아직 없는 것이 정상이다.
+  const unbound = specs.filter((s) => !s.paths.length && (s.open.length || (live(s) && !s.openAc))).map((s) => s.rel);
+  // missing: 닿는 곳이 가리키는 경로가 지금은 없다(옮김·이름 바꿈·오타). glob 으로 적은 것은 보지 않는다.
+  const missing = specs.filter((s) => live(s) || s.open.length)
+    .flatMap((s) => s.touched.filter((p) => !/[*?]/.test(p) && !fs.existsSync(path.join(root, p))).map((p) => `${s.rel} → ${p}`));
+  // unread: 표식처럼 보이지만 표식으로 읽지 않은 줄(파일:줄 번호).
+  const unread = specs.filter((s) => s.unread.length).map((s) => `${s.rel}:${s.unread.join(',')}`);
+  return { specs: specs.length, rules: keep.size, removed, open: specs.reduce((n, s) => n + s.open.length, 0), unbound, missing, unread, kept };
 }
 
-function selftest() {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'speclite-'));
+function fixtures(base) {
   const putIn = (dir) => (rel, text) => { fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.writeFileSync(path.join(dir, rel), text); };
   const read = (dir, rel) => fs.readFileSync(path.join(dir, rel), 'utf8');
   const pathsOf = (rule) => rule.split('---')[1];
@@ -178,12 +205,29 @@ function selftest() {
   const oldRule = read(edge, `${RULE_DIR}/2026-12-04-old.md`);
   const index2 = read(edge, 'specs/INDEX.md');
 
-  // 3) import 만 했을 때
+  // 3) 조용히 빠지던 것 — 표식이 어긋난 줄, 여러 줄의 닿는 곳, 없어진 경로, 사람이 둔 같은 이름의 파일
+  const drift = path.join(base, 'drift');
+  const putD = putIn(drift);
+  for (const f of ['src/a.py', 'src/b.py', 'src/c.py']) putD(f, '');
+  putD('specs/2026-12-01-resume.md', '# 이어서 한 스펙\n\n## 결정\n- D1 첫 세션의 결정이다 (답)\n\n## 완료 조건\n- [x] A1 첫 조건 → t.py::a\n닿는 곳: src/a.py\n- [x] A2 둘째 조건 → t.py::b\n닿는 곳: src/b.py\n');
+  putD('specs/2026-12-02-marks.md', '# 표식이 어긋난 스펙\n\n## 요구\n* [ ] 요구에 붙여 넣은 할 일\n### 결정 메모도 요구의 일부\n\n## 결정 사항\n- D1 절 이름이 달라 빠지는 결정 (답)\n\n## 범위 밖\n- `닿는 곳:` 줄을 말하는 문장은 표식이 아니다\n\n## 남은 것\n* [ ] R1 (보류) 별표 불릿 — src/c.py:1\n- [ ] **R2** (보류) 굵은 번호 — src/c.py:2\n- [ ] R3 (보류) 맞게 쓴 줄 — src/c.py:3\n  - [ ] R4 (보류) 들여 쓴 체크박스 — src/c.py:4\n- [ ] (보류) 번호 없는 줄 — src/c.py:5\n대체됨: → specs/x.md\n- 닿는 곳: src/c.py\n');
+  putD('specs/2026-12-03-moved.md', '# 파일을 옮긴 스펙\n\n## 결정\n- D1 옮기기 전에 정한 것이다 (답)\n닿는 곳: src/gone.py, src/a.py, src/**/*.py\n');
+  putD('specs/2026-12-04-decision-only.md', '# 결정만 남긴 노트\n\n## 결정\n- D1 닿는 곳을 적지 않은 결정이다 (답)\n');
+  putD('specs/2026-12-05-wip.md', '# 진행 중인 스펙\n\n## 결정\n- D1 아직 구현 전이다 (답)\n\n## 완료 조건\n- [ ] A1 조건\n');
+  putD('specs/2026-12-06-clash.md', '# 이름이 겹친 스펙\n\n## 결정\n- D1 규칙 이름이 사람이 둔 파일과 겹친다 (답)\n닿는 곳: src/b.py\n');
+  putD('specs/INDEX.md', '# 손으로 쓴 색인\n');
+  putD(`${RULE_DIR}/2026-12-06-clash.md`, '사람이 둔 같은 이름의 규칙');
+  fs.mkdirSync(path.join(drift, 'specs/2026-12-07-dir.md'));
+  fs.mkdirSync(path.join(drift, RULE_DIR, 'dir.md'));
+  const r4 = sync(drift);
+  const resume = pathsOf(read(drift, `${RULE_DIR}/2026-12-01-resume.md`));
+
+  // 4) import 만 했을 때
   const imp = path.join(base, 'imp');
   putIn(imp)('specs/2026-01-01-x.md', '# x\n');
   execFileSync(process.execPath, ['--input-type=module', '-e', `import ${JSON.stringify(import.meta.url)};`], { cwd: imp });
 
-  const checks = [
+  return [
     ['스펙 3개·규칙 2개·열린 항목 2건', r1.specs === 3 && r1.rules === 2 && r1.open === 2],
     ['대체된 스펙의 낡은 규칙만 지운다', r1.removed === 1 && fs.existsSync(path.join(root, RULE_DIR, 'mine.md'))],
     ['닿는 곳이 paths 가 된다', rule.includes("  - 'src/order/list.py'")],
@@ -202,9 +246,20 @@ function selftest() {
     ['대체된 스펙의 남은 것은 닫힐 때까지 남는다', oldRule.includes('R1 (보류) 널 처리 없음') && !oldRule.includes('옛 결정이다') && index2.includes('specs/2026-12-04-old.md (대체된 스펙)')],
     ['요구 원문 안의 줄은 표식으로 읽지 않는다', r3.specs === 6 && r3.rules === 5 && r3.open === 7 && index2.includes('## 열려 있는 스펙 (0건)') && index2.includes('대체됨 1건 제외')],
     ['경로를 못 찾은 남은 것은 원장에 싣고 따로 알린다', r3.unbound.join() === 'specs/2026-12-06-typo.md' && index2.includes('R1 (보류) 정렬이 느리다') && r1.unbound.length === 0],
+    ['닿는 곳이 여러 줄이면 합친다', resume.includes("'src/a.py'") && resume.includes("'src/b.py'")],
+    ['표식으로 읽지 않은 줄을 줄 번호로 알린다(요구 안의 줄·표식을 말하는 줄은 뺀다)', r4.unread.join() === 'specs/2026-12-02-marks.md:7,8,14,15,17,18,19,20' && r4.open === 1],
+    ['닿는 곳의 없는 경로를 알리고 glob 은 보지 않는다', r4.missing.join() === 'specs/2026-12-03-moved.md → src/gone.py'],
+    ['결정만 있고 경로가 없는 스펙을 알리되 진행 중인 것은 빼놓는다', r4.unbound.join() === 'specs/2026-12-04-decision-only.md'],
+    ['생성 표식이 없는 파일은 덮어쓰지 않고 알린다', r4.kept.join() === `${RULE_DIR}/2026-12-06-clash.md,specs/INDEX.md` && read(drift, 'specs/INDEX.md') === '# 손으로 쓴 색인\n' && read(drift, `${RULE_DIR}/2026-12-06-clash.md`) === '사람이 둔 같은 이름의 규칙'],
+    ['.md 로 끝나는 디렉터리가 있어도 멈추지 않는다', r4.specs === 6 && r4.rules === 3],
     ['import 만으로는 아무것도 쓰지 않는다', !fs.existsSync(path.join(imp, 'specs/INDEX.md'))],
   ];
-  fs.rmSync(base, { recursive: true, force: true });
+}
+
+function selftest() {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'speclite-'));
+  let checks; // 픽스처가 도중에 멈춰도 실패로 세고 임시 디렉터리를 치운다.
+  try { checks = fixtures(base); } catch (e) { checks = [[`픽스처를 돌리다 멈췄다 — ${e.message}`, false]]; } finally { fs.rmSync(base, { recursive: true, force: true }); }
   for (const [name, ok] of checks) console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}`);
   const failed = checks.filter(([, ok]) => !ok).length;
   console.log(failed ? `selftest: ${failed}건 실패` : `selftest: ${checks.length}/${checks.length} 통과`);
@@ -220,6 +275,9 @@ else if (isMain) {
   else {
     const r = sync(root);
     console.log(`speclite sync: 스펙 ${r.specs} · 규칙 ${r.rules}${r.removed ? ` (낡은 규칙 ${r.removed} 삭제)` : ''} · 남은 것 ${r.open}`);
-    if (r.unbound.length) console.log(`  파일에 묶이지 않은 남은 것이 있다(원장에만 실린다) — 근거에 실제 경로가 있는지 본다: ${r.unbound.join(', ')}`);
+    if (r.unbound.length) console.log(`  파일에 묶이지 않은 결정·남은 것이 있다(규칙이 없어 파일을 열어도 뜨지 않는다) — 닿는 곳이나 근거에 실제 경로가 있는지 본다: ${r.unbound.join(', ')}`);
+    if (r.missing.length) console.log(`  닿는 곳이 가리키는 경로가 없다(그 경로로는 더 뜨지 않는다) — 옮겼으면 닿는 곳을 지금 경로로 고친다: ${r.missing.join(', ')}`);
+    if (r.unread.length) console.log(`  표식처럼 보이지만 표식으로 읽지 않은 줄이 있다(파일:줄) — 스펙 형식에 맞춘다: ${r.unread.join(' · ')}`);
+    if (r.kept.length) console.log(`  생성 표식이 없는 파일은 덮어쓰지 않았다 — 사람이 둔 것이면 옮기거나 지우고 다시 돌린다: ${r.kept.join(', ')}`);
   }
 }
