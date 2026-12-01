@@ -2,7 +2,7 @@
 // speclite sync — specs/*.md 에서 두 가지 생성물을 다시 만든다. LLM 을 쓰지 않는다.
 //   1) .claude/rules/speclite/<스펙>.md : 경로 한정 규칙. 그 스펙이 닿은 파일을 Claude 가
 //      읽거나 고치는 순간, 그때의 결정과 남은 것이 컨텍스트에 들어온다.
-//   2) specs/INDEX.md : 사람이 보는 원장 — 남은 것 전부, 열린 스펙, 전체 목록.
+//   2) specs/INDEX.md : 사람이 보는 원장 — 남은 것 전부, 열린 스펙, 끊긴 것, 전체 목록.
 // 정본은 스펙 파일이다. 생성물은 지우고 다시 만들어도 같다.
 // 사용: node sync.mjs <프로젝트 루트>   |   node sync.mjs --selftest
 import fs from 'node:fs';
@@ -47,9 +47,46 @@ function evidencePaths(root, text) {
   return hit;
 }
 
+// 닫힌 완료 조건(`A1 … → 파일::이름, 파일::이름`)이 가리키는 테스트 파일. 가리킴마다 후보를 낸다 — 적힌 그대로, 그리고 괄호·따옴표를 벗긴 것.
+// `→ 수동:` 과 경로 모양이 아닌 글은 가리킴으로 보지 않는다.
+function testRefs(item) {
+  const at = item.lastIndexOf('→');
+  const ref = at < 0 ? '' : item.slice(at + 1).replace(/`/g, '').trim();
+  if (!ref || /^수동/.test(ref)) return [];
+  const peel = (s) => s.replace(/^[([{'"]+/, '').replace(/[)\]}.'"]+$/, '');
+  return ref.split(/,\s+/).map((seg, i) => {
+    if (seg.includes('::')) { const f = seg.split('::')[0].trim(); return [f, peel(f), peel(f.split(/\s+/).pop())]; } // 첫 '::' 앞이 파일이다(a.py::Class::method → a.py)
+    const first = seg.trim().split(/\s+/)[0];
+    return i === 0 && first.includes('/') ? [first, peel(first)] : []; // '::' 없이 쓴 것은 첫 낱말이 경로 모양일 때만 본다
+  });
+}
+
+// 끊긴 것 — 스펙이 가리키는데 지금은 없는 것. 규칙이 조용히 안 뜨거나, 완료 조건을 지키던 테스트가 사라진 자리다.
+// 가리키는 곳이 분명할 때만 판정한다(와일드카드·수동 확인·경로가 아닌 글은 건너뛴다). 막지 않고 알리기만 한다.
+function brokenOf(root, spec) {
+  const out = new Set();
+  const live = !spec.superseded;
+  // 닿는 곳: 규칙을 낼 스펙만 본다. 낼 것이 없는 스펙의 옛 경로는 없어져도 잃는 것이 없다.
+  if (spec.open.length || (live && spec.decisions.length)) {
+    for (const p of spec.touched) if (!/[*?]/.test(p) && !fs.existsSync(path.join(root, p))) out.add(`닿는 곳 ${p} 가 없다`);
+  }
+  // 닫힌 완료 조건의 테스트 파일: 대체된 스펙의 조건은 더 지킬 것이 아니라 보지 않는다.
+  for (const item of live ? spec.done : []) {
+    for (const cands of testRefs(item)) {
+      const rels = cands.map((c) => toRel(root, c)).filter(Boolean);
+      if (rels.length && !rels.some((r) => isFile(root, r))) out.add(`${item.match(/^A\d+/)[0]} 의 테스트 파일 ${rels[0]} 가 없다`);
+    }
+  }
+  // 대체됨이 가리키는 스펙: 옛 결정은 내려갔는데 따를 결정이 없게 된다. `대체됨: 기능 삭제` 같은 사유는 판정하지 않는다.
+  const next = spec.superseded.replace(/`/g, '').split(/\s+/).map((t) => t.replace(/^[([]+|[)\].,]+$/g, '')).find((t) => /\.md$/i.test(t));
+  const nextRel = next ? toRel(root, next) : '';
+  if (nextRel && !isFile(root, nextRel) && !isFile(root, `specs/${nextRel}`)) out.add(`대체됨이 가리키는 ${nextRel} 가 없다`);
+  return [...out];
+}
+
 function parseSpec(root, file) {
   const lines = fs.readFileSync(path.join(root, 'specs', file), 'utf8').replace(/^\uFEFF/, '').split(/\r?\n/);
-  const spec = { file, rel: `specs/${file}`, title: file, superseded: '', touched: [], decisions: [], open: [], openAc: 0 };
+  const spec = { file, rel: `specs/${file}`, title: file, superseded: '', touched: [], decisions: [], open: [], done: [], openAc: 0 };
   let section = '';
   let tail = null; // 바로 앞 항목이 든 목록. 들여 쓴 다음 줄을 그 항목에 잇는다 — 한 항목은 세 줄까지 쓸 수 있다.
   for (const raw of lines) {
@@ -64,10 +101,12 @@ function parseSpec(root, file) {
       spec.touched = [...new Set(line.slice(line.indexOf(':') + 1).split(',').map((s) => toRel(root, s.replace(/`/g, ''))).filter(Boolean))];
     } else if (/^- \[ \] R\d+/.test(line)) { spec.open.push(line.replace(/^- \[ \] /, '')); tail = spec.open; }
     else if (/^- \[ \] A\d+/.test(line)) spec.openAc += 1;
+    else if (/^- \[[xX]\] A\d+/.test(line)) { spec.done.push(line.replace(/^- \[[xX]\] /, '')); tail = spec.done; } // 닫힌 완료 조건 — 가리키는 테스트 파일만 본다
     else if (section === '결정' && /^- /.test(line)) { spec.decisions.push(line.slice(2)); tail = spec.decisions; }
   }
   const evidence = spec.open.flatMap((item) => [...evidencePaths(root, item)]);
   spec.paths = [...new Set([...spec.touched, ...evidence])].sort();
+  spec.broken = brokenOf(root, spec);
   return spec;
 }
 
@@ -98,8 +137,10 @@ function indexText(specs) {
   // 대체는 결정을 내릴 뿐 남은 것을 닫지 않는다 — 대체된 스펙의 열린 항목도 닫힐 때까지 싣는다.
   const open = specs.flatMap((s) => s.open.map((r) => `- ${r} — ${s.rel}${s.superseded ? ' (대체된 스펙)' : ''}`));
   const wip = live.filter((s) => s.openAc > 0);
+  const broken = specs.flatMap((s) => s.broken.map((b) => `- ${b} — ${s.rel}`));
   const out = [MARK, '# 스펙 원장', '', `## 남은 것 (${open.length}건)`, ...(open.length ? open : ['- 없음']), '',
     `## 열려 있는 스펙 (${wip.length}건)`, ...(wip.length ? wip.map((s) => `- ${s.title} · 완료 조건 ${s.openAc}개 남음 — ${s.rel}`) : ['- 없음']), '',
+    `## 끊긴 것 (${broken.length}건)`, ...(broken.length ? broken : ['- 없음']), '',
     `## 전체 (최신순 ${live.length}건 · 대체됨 ${specs.length - live.length}건 제외)`,
     ...live.map((s) => `- ${s.title} · 결정 ${s.decisions.length} · 남은 것 ${s.open.length}${s.touched.length ? ` · 닿는 곳: ${s.touched.join(', ')}` : ''} — ${s.rel}`), ''];
   return out.join('\n');
@@ -114,7 +155,7 @@ function writeIfChanged(file, text) {
 
 export function sync(root) {
   const specDir = path.join(root, 'specs');
-  if (!fs.existsSync(specDir)) return { specs: 0, rules: 0, removed: 0, open: 0, unbound: [] };
+  if (!fs.existsSync(specDir)) return { specs: 0, rules: 0, removed: 0, open: 0, unbound: [], broken: [] };
   const files = fs.readdirSync(specDir).filter((f) => f.endsWith('.md') && f !== 'INDEX.md').sort().reverse();
   const specs = files.map((f) => parseSpec(root, f));
   const ruleDir = path.join(root, RULE_DIR);
@@ -135,7 +176,8 @@ export function sync(root) {
   writeIfChanged(path.join(specDir, 'INDEX.md'), indexText(specs));
   // 남은 것은 있는데 경로를 하나도 못 찾은 스펙 — 원장에만 있고 파일을 열어도 뜨지 않는다. 막지 않고 알리기만 한다.
   const unbound = specs.filter((s) => s.open.length && !s.paths.length).map((s) => s.rel);
-  return { specs: specs.length, rules: keep.size, removed, open: specs.reduce((n, s) => n + s.open.length, 0), unbound };
+  const broken = specs.flatMap((s) => s.broken.map((b) => `${b} — ${s.rel}`)); // 원장의 «끊긴 것»과 같은 줄
+  return { specs: specs.length, rules: keep.size, removed, open: specs.reduce((n, s) => n + s.open.length, 0), unbound, broken };
 }
 
 function selftest() {
@@ -147,7 +189,7 @@ function selftest() {
   // 1) 기본 흐름
   const root = path.join(base, 'basic');
   const put = putIn(root);
-  put('src/order/list.py', ''); put('src/app/[id]/page.tsx', ''); put('db/guard.py', '');
+  put('src/order/list.py', ''); put('src/app/[id]/page.tsx', ''); put('db/guard.py', ''); put('t.py', '');
   put('specs/2026-11-20-order-list.md', '# 주문 목록\n대체됨: → specs/2026-12-01-order-search.md\n\n## 결정\n- D1 정렬은 주문일 내림차순이다 (답)\n\n## 완료 조건\n- [x] A1 빈 목록 → t.py::a\n닿는 곳: src/order/list.py\n');
   put('specs/2026-12-01-order-search.md', '# 주문 검색\n잇는 스펙: specs/2026-11-20-order-list.md (대체)\n\n## 결정\n- D1 검색은 부분 일치다 (답)\n- D2 정렬은 관련도순이다 (변경) — "최신순은 쓸모없다"\n\n## 완료 조건\n- [x] A1 빈 검색어 → t.py::b\n- [ ] A2 결과 없음\n\n## 남은 것\n- [ ] R1 (미검증) 운영 데이터 정렬 속도 — src/order/list.py:40 1만 건 미측정\n- [x] R2 (보류) 닫힌 항목 → 기각: 재현 안 됨\n닿는 곳: src/order/list.py, src/app/[id]/page.tsx\n');
   put('specs/2026-12-02-db-guard.md', '# DB 가드 정책 조사\n\n## 남은 것\n- [ ] R1 (보류) 조회 차단 여부 미결 — db/guard.py:12 조회 갈래가 둘, 버전 1.0.18 과 무관\n');
@@ -178,7 +220,20 @@ function selftest() {
   const oldRule = read(edge, `${RULE_DIR}/2026-12-04-old.md`);
   const index2 = read(edge, 'specs/INDEX.md');
 
-  // 3) import 만 했을 때
+  // 3) 끊긴 것 — 스펙이 가리키는데 지금은 없는 것. 가리키는 곳이 분명하지 않은 것은 잡지 않는다.
+  const drift = path.join(base, 'drift');
+  const putD = putIn(drift);
+  for (const f of ['src/pay.py', 'src/lib/x.py', 'tests/test_ok.py', 'tests/my test.py']) putD(f, '');
+  putD('specs/2026-12-01-moved.md', '# 결제 재시도\n\n## 결정\n- D1 재시도는 3회다 (변경)\n\n## 완료 조건\n- [x] A1 3회 실패 시 중단 → tests/test_ok.py::TestRetry::test_stop\n- [x] A2 간격은 지수로 늘린다 → tests/test_gone.py::test_a, tests/test_ok.py::test_b\n- [x] A3 화면 문구 → 수동: tests/none.py::test_x 를 손으로 돌려 봄\n- [x] A4 타임아웃이면 다시 건다\n  → tests/test_wrapped_gone.py::test_c\n- [x] A5 공백 경로 → `tests/my test.py::test_d`\n- [ ] A6 아직 못 한 것 → tests/test_later.py::test_e\n- [x] A7 부하 → 통합 환경에서 확인\n닿는 곳: src/pay.py, src/pay_old.py, src/lib, src/gen/*.py\n');
+  putD('specs/2026-11-03-renamed.md', '# 결제 초안\n대체됨: → 2026-12-01-moved.md\n\n## 결정\n- D1 초안의 결정이다 (가정)\n\n## 남은 것\n- [ ] R1 (보류) 금액 반올림 — src/pay.py:3 원 단위 미정\n닿는 곳: src/gone2.py\n');
+  putD('specs/2026-11-02-dropped.md', '# 쿠폰\n대체됨: 기능 삭제\n\n## 결정\n- D1 쿠폰은 한 번만 쓴다 (답)\n닿는 곳: src/gone.py\n');
+  putD('specs/2026-11-01-retired.md', '# 옛 결제\n대체됨: → specs/2026-12-09-nowhere.md\n\n## 결정\n- D1 옛 결정이다 (답)\n\n## 완료 조건\n- [x] A1 옛 조건 → tests/test_gone2.py::t\n닿는 곳: src/gone.py\n');
+  const r4 = sync(drift);
+  const lost = r4.broken.join('\n');
+  const movedRule = read(drift, `${RULE_DIR}/2026-12-01-moved.md`);
+  const index4 = read(drift, 'specs/INDEX.md');
+
+  // 4) import 만 했을 때
   const imp = path.join(base, 'imp');
   putIn(imp)('specs/2026-01-01-x.md', '# x\n');
   execFileSync(process.execPath, ['--input-type=module', '-e', `import ${JSON.stringify(import.meta.url)};`], { cwd: imp });
@@ -202,6 +257,11 @@ function selftest() {
     ['대체된 스펙의 남은 것은 닫힐 때까지 남는다', oldRule.includes('R1 (보류) 널 처리 없음') && !oldRule.includes('옛 결정이다') && index2.includes('specs/2026-12-04-old.md (대체된 스펙)')],
     ['요구 원문 안의 줄은 표식으로 읽지 않는다', r3.specs === 6 && r3.rules === 5 && r3.open === 7 && index2.includes('## 열려 있는 스펙 (0건)') && index2.includes('대체됨 1건 제외')],
     ['경로를 못 찾은 남은 것은 원장에 싣고 따로 알린다', r3.unbound.join() === 'specs/2026-12-06-typo.md' && index2.includes('R1 (보류) 정렬이 느리다') && r1.unbound.length === 0],
+    ['멀쩡한 프로젝트에는 끊긴 것이 없다', r1.broken.length === 0 && r3.broken.length === 0 && index.includes('## 끊긴 것 (0건)\n- 없음')],
+    ['없어진 닿는 곳을 알린다 — 디렉터리·와일드카드와 규칙을 내지 않는 스펙은 빼고', lost.includes('닿는 곳 src/pay_old.py 가 없다 — specs/2026-12-01-moved.md') && lost.includes('닿는 곳 src/gone2.py 가 없다 — specs/2026-11-03-renamed.md') && !/src\/(lib|gen|gone\.py|pay\.py)/.test(lost)],
+    ['닫힌 완료 조건의 테스트 파일이 없으면 알린다 — 수동 확인·열린 조건·대체된 스펙은 빼고', lost.includes('A2 의 테스트 파일 tests/test_gone.py 가 없다') && lost.includes('A4 의 테스트 파일 tests/test_wrapped_gone.py 가 없다') && !/test_ok|none\.py|my test|test_later|test_gone2|A[13567] /.test(lost)],
+    ['대체됨이 가리키는 스펙이 없으면 알린다 — 사유만 적은 것과 파일 이름만 적은 것은 빼고', lost.includes('대체됨이 가리키는 specs/2026-12-09-nowhere.md 가 없다 — specs/2026-11-01-retired.md') && lost.split('대체됨이 가리키는').length === 2],
+    ['끊긴 것은 원장에 싣고 규칙 문안은 그대로 둔다', r4.broken.length === 5 && index4.includes('## 끊긴 것 (5건)') && r4.broken.every((b) => index4.includes(`- ${b}`)) && !movedRule.includes('끊긴') && movedRule.includes("  - 'src/pay_old.py'")],
     ['import 만으로는 아무것도 쓰지 않는다', !fs.existsSync(path.join(imp, 'specs/INDEX.md'))],
   ];
   fs.rmSync(base, { recursive: true, force: true });
@@ -219,7 +279,8 @@ else if (isMain) {
   if (!fs.existsSync(path.join(root, 'specs'))) console.log(`speclite sync: ${slash(root)}/specs 가 없다 — 만든 것 없음. 프로젝트 루트를 인자로 준다.`);
   else {
     const r = sync(root);
-    console.log(`speclite sync: 스펙 ${r.specs} · 규칙 ${r.rules}${r.removed ? ` (낡은 규칙 ${r.removed} 삭제)` : ''} · 남은 것 ${r.open}`);
+    console.log(`speclite sync: 스펙 ${r.specs} · 규칙 ${r.rules}${r.removed ? ` (낡은 규칙 ${r.removed} 삭제)` : ''} · 남은 것 ${r.open}${r.broken.length ? ` · 끊긴 것 ${r.broken.length}` : ''}`);
     if (r.unbound.length) console.log(`  파일에 묶이지 않은 남은 것이 있다(원장에만 실린다) — 근거에 실제 경로가 있는지 본다: ${r.unbound.join(', ')}`);
+    if (r.broken.length) console.log(`  끊긴 것이 있다(원장에도 실린다) — 옮긴 것이면 스펙의 그 경로만 새 경로로 고치고, 아니면 고치지 말고 사용자에게 알린다:\n${r.broken.map((b) => `    ${b}`).join('\n')}`);
   }
 }
