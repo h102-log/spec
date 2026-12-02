@@ -1,0 +1,11 @@
+{
+  "name": "spec",
+  "owner": { "name": "bh102" },
+  "plugins": [
+    {
+      "name": "speclite",
+      "source": "./speclite",
+      "description": "결정·완료 조건·남은 것을 적는 얇은 스펙"
+    }
+  ]
+}
