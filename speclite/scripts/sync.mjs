@@ -123,7 +123,7 @@ const yamlPath = (p) => `  - '${globOf(p).replace(/'/g, "''")}'`;
 // 실린 글자가 곧 되풀이되는 비용이다. 모양을 알아보지 못한 줄은 자르지 않는다 — 결정 문장이 잘리는 것보다 긴 줄이 낫다.
 //
 // 결정 `D1 <결정 문장> (태그) — 근거: …`: 태그까지만 남기고 `(가정 · 대안: …)` 의 대안도 뗀다.
-// 태그는 앞이 공백이고 답·변경·가정으로 시작하는 괄호 묶음이며, 그 뒤가 줄 끝이거나 ` —`·` 근거:` 일 때만 태그로 본다
+// 태그는 앞이 공백이고 답·변경·가정으로 시작하는 괄호 묶음이며, 그 뒤가 줄 끝이거나 ` —`·` 근거:`·` · 버린 대안:` 일 때만 태그로 본다
 // (`D6(가정)에 대한 답이다 (답)` 의 앞 괄호는 태그가 아니다).
 function decisionHead(item) {
   for (const m of item.matchAll(/\s\((?=답|변경|가정)/g)) {
@@ -134,7 +134,7 @@ function decisionHead(item) {
       if (item[i] === '(') depth += 1;
       else if (item[i] === ')' && (depth -= 1) === 0) close = i;
     }
-    if (close < 0 || !/^(\s+(—|근거:)|\s*$)/.test(item.slice(close + 1))) continue;
+    if (close < 0 || !/^(\s+(—|근거:|·\s+버린 대안:)|\s*$)/.test(item.slice(close + 1))) continue;
     return `${item.slice(0, open)}(${item.slice(open + 1, close).split(/\s+·\s+대안:/)[0].trim()})`;
   }
   return item;
@@ -287,7 +287,7 @@ function selftest() {
   const brief = path.join(base, 'brief');
   const putB = putIn(brief);
   putB('src/a.py', '');
-  putB('specs/2026-12-01-cut.md', '# 자르기\n\n## 결정\n- D1 앞 스펙의 D6(가정)에 대한 답이다 (답) — 근거: 사용자가 고름 · 버린 대안: 그대로 둠\n- D2 주기는 1초다 (가정 · 대안: 2초(느림), 10초) — 근거: 실측\n- D3 값은 둘이다 (1초는 답, 5초는 가정 · 대안: 2초)\n- D4 처음 값 (가정)은 버리고 2초로 한다 (변경) — 근거: 실측\n\n## 남은 것\n- [ ] R1 (미결) 자리는 시작값이다 — src/a.py:7 배율을 뺀 나머지다\n- [ ] R2 (미검증) 화면을 보지 않았다 — 사용자가 본다. src/a.py:9 에서 그린다\n닿는 곳: src/a.py\n');
+  putB('specs/2026-12-01-cut.md', '# 자르기\n\n## 결정\n- D1 앞 스펙의 D6(가정)에 대한 답이다 (답) — 근거: 사용자가 고름 · 버린 대안: 그대로 둠\n- D2 주기는 1초다 (가정 · 대안: 2초(느림), 10초) — 근거: 실측\n- D3 값은 둘이다 (1초는 답, 5초는 가정 · 대안: 2초)\n- D4 처음 값 (가정)은 버리고 2초로 한다 (변경) — 근거: 실측\n- D5 품종은 아홉이다 (답) · 버린 대안: 다섯\n\n## 남은 것\n- [ ] R1 (미결) 자리는 시작값이다 — src/a.py:7 배율을 뺀 나머지다\n- [ ] R2 (미검증) 화면을 보지 않았다 — 사용자가 본다. src/a.py:9 에서 그린다\n닿는 곳: src/a.py\n');
   sync(brief);
   const cut = read(brief, `${RULE_DIR}/2026-12-01-cut.md`);
   const howtoB = fs.existsSync(path.join(brief, RULE_DIR, GUIDE));
@@ -320,7 +320,7 @@ function selftest() {
     ['끊긴 것은 원장에 싣고 규칙 문안은 그대로 둔다', r4.broken.length === 5 && index4.includes('## 끊긴 것 (5건)') && r4.broken.every((b) => index4.includes(`- ${b}`)) && !movedRule.includes('끊긴') && movedRule.includes("  - 'src/pay_old.py'")],
     ['import 만으로는 아무것도 쓰지 않는다', !fs.existsSync(path.join(imp, 'specs/INDEX.md'))],
     ['규칙에는 결론만 싣는다 — 근거·버린 대안·증상은 출처에 둔다', rule.includes('- D2 정렬은 관련도순이다 (변경)\n') && !rule.includes('최신순은 쓸모없다') && rule.includes('- R1 (미검증) 운영 데이터 정렬 속도 — src/order/list.py:40\n') && !rule.includes('1만 건 미측정') && cut.includes('- R1 (미결) 자리는 시작값이다 — src/a.py:7\n') && cut.includes('- R2 (미검증) 화면을 보지 않았다\n')],
-    ['태그만 남기고, 태그가 아닌 괄호와 알아보지 못한 줄은 자르지 않는다', cut.includes('- D1 앞 스펙의 D6(가정)에 대한 답이다 (답)\n') && cut.includes('- D2 주기는 1초다 (가정)\n') && cut.includes('- D3 값은 둘이다 (1초는 답, 5초는 가정 · 대안: 2초)\n') && cut.includes('- D4 처음 값 (가정)은 버리고 2초로 한다 (변경)\n')],
+    ['태그만 남기고, 태그가 아닌 괄호와 알아보지 못한 줄은 자르지 않는다', cut.includes('- D1 앞 스펙의 D6(가정)에 대한 답이다 (답)\n') && cut.includes('- D2 주기는 1초다 (가정)\n') && cut.includes('- D3 값은 둘이다 (1초는 답, 5초는 가정 · 대안: 2초)\n') && cut.includes('- D4 처음 값 (가정)은 버리고 2초로 한다 (변경)\n') && cut.includes('- D5 품종은 아홉이다 (답)\n')],
     ['다루는 법은 규칙이 있는 동안만 한 벌 둔다 — paths 는 모든 규칙의 합집합이고 규칙 수에는 넣지 않는다', howto.includes("  - 'src/order/list.py'") && howto.includes("  - 'db/guard.py'") && howto.includes('그 차이를 함께 말한다') && !rule.includes('그 차이를 함께 말한다') && rule.includes('출처에서 근거를 읽고 사용자에게 묻는다') && howtoB && r5.rules === 0 && r5.removed === 2 && !fs.existsSync(path.join(brief, RULE_DIR, GUIDE))],
   ];
   fs.rmSync(base, { recursive: true, force: true });
