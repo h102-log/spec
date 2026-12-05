@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // speclite sync — specs/*.md 에서 두 가지 생성물을 다시 만든다. LLM 을 쓰지 않는다.
 //   1) .claude/rules/speclite/<스펙>.md : 경로 한정 규칙. 그 스펙이 닿은 파일을 Claude 가
-//      읽거나 고치는 순간, 그때의 결정과 남은 것이 컨텍스트에 들어온다.
+//      읽거나 고치는 순간, 그때의 결정과 남은 것의 결론이 컨텍스트에 들어온다. 근거는 스펙에 남는다.
+//      같은 폴더의 guide.md 는 그 규칙들을 다루는 법 한 벌이다 — 규칙마다 되풀이하지 않는다.
 //   2) specs/INDEX.md : 사람이 보는 원장 — 남은 것 전부, 열린 스펙, 끊긴 것, 전체 목록.
 // 정본은 스펙 파일이다. 생성물은 지우고 다시 만들어도 같다.
 // 사용: node sync.mjs <프로젝트 루트>   |   node sync.mjs --selftest
@@ -13,6 +14,7 @@ import { pathToFileURL } from 'node:url';
 
 const MARK = '<!-- speclite 생성물 — 직접 고치지 않는다. 고칠 곳은 스펙 파일이다. -->';
 const RULE_DIR = '.claude/rules/speclite';
+const GUIDE = 'guide.md';
 const slash = (p) => p.replace(/\\/g, '/');
 const isFile = (root, rel) => { try { return fs.statSync(path.join(root, rel)).isFile(); } catch { return false; } };
 
@@ -117,19 +119,56 @@ function parseSpec(root, file) {
 const globOf = (p) => (p.includes('/') ? p : `/${p}`).replace(/\[/g, '\\[').replace(/[{},]/g, '?');
 const yamlPath = (p) => `  - '${globOf(p).replace(/'/g, "''")}'`;
 
+// 규칙은 목차다 — 결론만 싣고 근거·버린 대안·증상은 출처 스펙에 둔다. 규칙은 파일을 열 때마다, 압축 뒤에는 다시 들어오므로
+// 실린 글자가 곧 되풀이되는 비용이다. 모양을 알아보지 못한 줄은 자르지 않는다 — 결정 문장이 잘리는 것보다 긴 줄이 낫다.
+//
+// 결정 `D1 <결정 문장> (태그) — 근거: …`: 태그까지만 남기고 `(가정 · 대안: …)` 의 대안도 뗀다.
+// 태그는 앞이 공백이고 답·변경·가정으로 시작하는 괄호 묶음이며, 그 뒤가 줄 끝이거나 ` —`·` 근거:` 일 때만 태그로 본다
+// (`D6(가정)에 대한 답이다 (답)` 의 앞 괄호는 태그가 아니다).
+function decisionHead(item) {
+  for (const m of item.matchAll(/\s\((?=답|변경|가정)/g)) {
+    const open = m.index + 1;
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < item.length && close < 0; i += 1) {
+      if (item[i] === '(') depth += 1;
+      else if (item[i] === ')' && (depth -= 1) === 0) close = i;
+    }
+    if (close < 0 || !/^(\s+(—|근거:)|\s*$)/.test(item.slice(close + 1))) continue;
+    return `${item.slice(0, open)}(${item.slice(open + 1, close).split(/\s+·\s+대안:/)[0].trim()})`;
+  }
+  return item;
+}
+
+// 남은 것 `R1 (태그) <항목> — <파일:줄> <한 줄>`: 항목과 근거의 첫 `파일:줄` 까지만 남긴다 — 어디 일인지는 보이게 둔다.
+function openHead(item) {
+  const cuts = [...item.matchAll(/ — (\S+)/g)];
+  const at = cuts.find((m) => /[/\\]|\.\w+(:\d+|#L\d+)?$|:\d+$|#L\d+$/.test(m[1]));
+  if (at) return `${item.slice(0, at.index)} — ${at[1]}`;
+  return cuts.length ? item.slice(0, cuts[0].index) : item;
+}
+
 function ruleText(spec) {
   const decisions = spec.superseded ? [] : spec.decisions; // 대체된 스펙은 결정을 내리고 남은 것만 싣는다.
   const out = ['---', 'paths:', ...spec.paths.map(yamlPath), '---', MARK, `# 이 파일에는 전에 정한 것이 있다 — ${spec.title}`, '', `출처: ${spec.rel}`];
   if (spec.superseded) out.push(`대체됨: ${spec.superseded} — 결정은 그쪽을 따른다. 아래 남은 것은 아직 닫히지 않았다.`);
-  if (decisions.length) out.push('', '그때의 결정', ...decisions.map((d) => `- ${d}`));
-  if (spec.open.length) out.push('', '아직 남은 것', ...spec.open.map((r) => `- ${r}`));
-  out.push('');
-  if (decisions.length) out.push('지금 하려는 일이 위 결정을 뒤집으면, 고치기 전에 그때 무엇을 왜 정했는지 알리고 뒤집을지 묻는다.');
-  if (spec.open.length) out.push('위 남은 것에 걸리면, 지금 어떤 상태인지 알리고 이번에 어떻게 할지 묻는다.');
-  out.push('이 규칙이 수정 뒤에야 떴다면(읽지 않고 바로 고친 경우), 방금 바꾼 것이 위 항목에 걸리는지 보고 걸리면 알린 뒤 그대로 둘지 묻는다.');
-  if (decisions.length) out.push('`(답)`·`(변경)`은 사람이 정한 것이고 `(가정)`은 묻지 않고 정했던 것이다 — 알릴 때 그 차이를 함께 말한다.');
-  out.push('읽기만 하거나 위 항목과 무관한 수정이면 언급하지 않는다.', '');
+  if (decisions.length) out.push('', '그때의 결정', ...decisions.map((d) => `- ${decisionHead(d)}`));
+  if (spec.open.length) out.push('', '아직 남은 것', ...spec.open.map((r) => `- ${openHead(r)}`));
+  // 다루는 법 전부는 guide.md 에 있다. 이 한 줄은 그것 없이 이 규칙만 읽혀도 묻고 고치게 하려는 것이다.
+  out.push('', '위는 결론만이다. 뒤집거나 걸리면 고치기 전에 출처에서 근거를 읽고 사용자에게 묻는다. 무관하면 언급하지 않는다.', '');
   return out.join('\n');
+}
+
+// 규칙을 다루는 법 한 벌. paths 가 모든 규칙의 합집합이라 어느 규칙이 뜨든 함께 뜨고, 규칙이 몇 개 뜨든 한 번만 실린다.
+// 이 문장들도 나중 세션의 컨텍스트에 그대로 들어가는 프롬프트다.
+function guideText(paths) {
+  return ['---', 'paths:', ...paths.map(yamlPath), '---', MARK, '# speclite 규칙을 다루는 법', '',
+    '`이 파일에는 전에 정한 것이 있다`로 시작하는 규칙은 스펙의 목차다. 결정과 남은 것의 결론만 싣고, 근거·버린 대안·증상은 규칙의 `출처:` 스펙에 있다.', '',
+    '지금 하려는 일이 그 결정을 뒤집으면, 고치기 전에 출처를 읽고 그때 무엇을 왜 정했는지 알린 뒤 뒤집을지 묻는다.',
+    '남은 것에 걸리면, 출처에서 지금 어떤 상태인지 보고 알린 뒤 이번에 어떻게 할지 묻는다.',
+    '규칙이 수정 뒤에야 떴다면(읽지 않고 바로 고친 경우), 방금 바꾼 것이 그 항목에 걸리는지 보고 걸리면 알린 뒤 그대로 둘지 묻는다.',
+    '`(답)`·`(변경)`은 사람이 정한 것이고 `(가정)`은 묻지 않고 정했던 것이다 — 알릴 때 그 차이를 함께 말한다.',
+    '읽기만 하거나 그 항목과 무관한 수정이면 언급하지 않고 출처도 열지 않는다.', ''].join('\n');
 }
 
 function indexText(specs) {
@@ -166,6 +205,11 @@ export function sync(root) {
     keep.add(s.file);
     writeIfChanged(path.join(ruleDir, s.file), ruleText(s));
   }
+  const rules = keep.size;
+  if (rules) { // 다루는 법은 규칙이 있는 동안만 둔다. 규칙이 다 없어지면 아래에서 함께 지워진다.
+    writeIfChanged(path.join(ruleDir, GUIDE), guideText([...new Set(specs.filter((s) => keep.has(s.file)).flatMap((s) => s.paths))].sort()));
+    keep.add(GUIDE);
+  }
   let removed = 0; // 생성 표식이 있는 파일만 지운다 — 사람이 둔 규칙은 건드리지 않는다.
   if (fs.existsSync(ruleDir)) {
     for (const f of fs.readdirSync(ruleDir)) {
@@ -177,7 +221,7 @@ export function sync(root) {
   // 남은 것은 있는데 경로를 하나도 못 찾은 스펙 — 원장에만 있고 파일을 열어도 뜨지 않는다. 막지 않고 알리기만 한다.
   const unbound = specs.filter((s) => s.open.length && !s.paths.length).map((s) => s.rel);
   const broken = specs.flatMap((s) => s.broken.map((b) => `${b} — ${s.rel}`)); // 원장의 «끊긴 것»과 같은 줄
-  return { specs: specs.length, rules: keep.size, removed, open: specs.reduce((n, s) => n + s.open.length, 0), unbound, broken };
+  return { specs: specs.length, rules, removed, open: specs.reduce((n, s) => n + s.open.length, 0), unbound, broken };
 }
 
 function selftest() {
@@ -199,6 +243,7 @@ function selftest() {
   const rule = read(root, `${RULE_DIR}/2026-12-01-order-search.md`);
   const guard = read(root, `${RULE_DIR}/2026-12-02-db-guard.md`);
   const index = read(root, 'specs/INDEX.md');
+  const howto = read(root, `${RULE_DIR}/${GUIDE}`);
   const before = fs.statSync(path.join(root, 'specs/INDEX.md')).mtimeMs;
   const r2 = sync(root);
 
@@ -238,6 +283,17 @@ function selftest() {
   putIn(imp)('specs/2026-01-01-x.md', '# x\n');
   execFileSync(process.execPath, ['--input-type=module', '-e', `import ${JSON.stringify(import.meta.url)};`], { cwd: imp });
 
+  // 5) 결론만 싣기 — 태그 뒤의 근거와 괄호 속 대안은 떼고, 모양을 알아보지 못한 줄은 그대로 둔다
+  const brief = path.join(base, 'brief');
+  const putB = putIn(brief);
+  putB('src/a.py', '');
+  putB('specs/2026-12-01-cut.md', '# 자르기\n\n## 결정\n- D1 앞 스펙의 D6(가정)에 대한 답이다 (답) — 근거: 사용자가 고름 · 버린 대안: 그대로 둠\n- D2 주기는 1초다 (가정 · 대안: 2초(느림), 10초) — 근거: 실측\n- D3 값은 둘이다 (1초는 답, 5초는 가정 · 대안: 2초)\n- D4 처음 값 (가정)은 버리고 2초로 한다 (변경) — 근거: 실측\n\n## 남은 것\n- [ ] R1 (미결) 자리는 시작값이다 — src/a.py:7 배율을 뺀 나머지다\n- [ ] R2 (미검증) 화면을 보지 않았다 — 사용자가 본다. src/a.py:9 에서 그린다\n닿는 곳: src/a.py\n');
+  sync(brief);
+  const cut = read(brief, `${RULE_DIR}/2026-12-01-cut.md`);
+  const howtoB = fs.existsSync(path.join(brief, RULE_DIR, GUIDE));
+  putB('specs/2026-12-01-cut.md', '# 자르기\n');
+  const r5 = sync(brief);
+
   const checks = [
     ['스펙 3개·규칙 2개·열린 항목 2건', r1.specs === 3 && r1.rules === 2 && r1.open === 2],
     ['대체된 스펙의 낡은 규칙만 지운다', r1.removed === 1 && fs.existsSync(path.join(root, RULE_DIR, 'mine.md'))],
@@ -253,7 +309,7 @@ function selftest() {
     ['BOM 이 붙어도 제목을 읽는다', index2.includes('- 루트 파일 · 결정 1')],
     ['근거의 괄호·대괄호 경로와 붙은 조사를 읽는다', evPaths.includes("'src/app/\\[id]/page.tsx'") && evPaths.includes("'src/app/(shop)/cart.tsx'") && !evPaths.includes("'/page.tsx'")],
     ['확장자 없는 파일·점 파일은 줄 번호로 읽고 루트 밖은 버린다', evPaths.includes("'/Dockerfile'") && evPaths.includes("'/.env'") && !evPaths.includes('outside')],
-    ['들여 쓴 다음 줄을 항목에 잇는다', multi.includes("  - 'src/b.py'") && multi.includes('(변경) 근거: "최신순은 쓸모없다"') && multi.includes('정렬 속도 src/b.py:40 1만 건 미측정')],
+    ['들여 쓴 다음 줄을 항목에 잇는다', multi.includes("  - 'src/b.py'") && multi.includes('- D1 정렬은 관련도순이다 (변경)\n') && !multi.includes('최신순') && multi.includes('정렬 속도 src/b.py:40 1만 건 미측정')],
     ['대체된 스펙의 남은 것은 닫힐 때까지 남는다', oldRule.includes('R1 (보류) 널 처리 없음') && !oldRule.includes('옛 결정이다') && index2.includes('specs/2026-12-04-old.md (대체된 스펙)')],
     ['요구 원문 안의 줄은 표식으로 읽지 않는다', r3.specs === 6 && r3.rules === 5 && r3.open === 7 && index2.includes('## 열려 있는 스펙 (0건)') && index2.includes('대체됨 1건 제외')],
     ['경로를 못 찾은 남은 것은 원장에 싣고 따로 알린다', r3.unbound.join() === 'specs/2026-12-06-typo.md' && index2.includes('R1 (보류) 정렬이 느리다') && r1.unbound.length === 0],
@@ -263,6 +319,9 @@ function selftest() {
     ['대체됨이 가리키는 스펙이 없으면 알린다 — 사유만 적은 것과 파일 이름만 적은 것은 빼고', lost.includes('대체됨이 가리키는 specs/2026-12-09-nowhere.md 가 없다 — specs/2026-11-01-retired.md') && lost.split('대체됨이 가리키는').length === 2],
     ['끊긴 것은 원장에 싣고 규칙 문안은 그대로 둔다', r4.broken.length === 5 && index4.includes('## 끊긴 것 (5건)') && r4.broken.every((b) => index4.includes(`- ${b}`)) && !movedRule.includes('끊긴') && movedRule.includes("  - 'src/pay_old.py'")],
     ['import 만으로는 아무것도 쓰지 않는다', !fs.existsSync(path.join(imp, 'specs/INDEX.md'))],
+    ['규칙에는 결론만 싣는다 — 근거·버린 대안·증상은 출처에 둔다', rule.includes('- D2 정렬은 관련도순이다 (변경)\n') && !rule.includes('최신순은 쓸모없다') && rule.includes('- R1 (미검증) 운영 데이터 정렬 속도 — src/order/list.py:40\n') && !rule.includes('1만 건 미측정') && cut.includes('- R1 (미결) 자리는 시작값이다 — src/a.py:7\n') && cut.includes('- R2 (미검증) 화면을 보지 않았다\n')],
+    ['태그만 남기고, 태그가 아닌 괄호와 알아보지 못한 줄은 자르지 않는다', cut.includes('- D1 앞 스펙의 D6(가정)에 대한 답이다 (답)\n') && cut.includes('- D2 주기는 1초다 (가정)\n') && cut.includes('- D3 값은 둘이다 (1초는 답, 5초는 가정 · 대안: 2초)\n') && cut.includes('- D4 처음 값 (가정)은 버리고 2초로 한다 (변경)\n')],
+    ['다루는 법은 규칙이 있는 동안만 한 벌 둔다 — paths 는 모든 규칙의 합집합이고 규칙 수에는 넣지 않는다', howto.includes("  - 'src/order/list.py'") && howto.includes("  - 'db/guard.py'") && howto.includes('그 차이를 함께 말한다') && !rule.includes('그 차이를 함께 말한다') && rule.includes('출처에서 근거를 읽고 사용자에게 묻는다') && howtoB && r5.rules === 0 && r5.removed === 2 && !fs.existsSync(path.join(brief, RULE_DIR, GUIDE))],
   ];
   fs.rmSync(base, { recursive: true, force: true });
   for (const [name, ok] of checks) console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}`);
