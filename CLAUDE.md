@@ -11,22 +11,23 @@ Claude Code 플러그인 `speclite` 하나를 담은 리포다(`speclite/`). 스
 ## 명령
 
 ```bash
-node speclite/scripts/sync.mjs --selftest      # 유일한 테스트. 24항목, 하나라도 틀리면 exit 1
+node speclite/scripts/sync.mjs --selftest      # 유일한 테스트. 27항목, 하나라도 틀리면 exit 1
 node speclite/scripts/sync.mjs <프로젝트 루트>   # 그 프로젝트의 specs/ 에서 규칙과 원장을 다시 만든다
 claude --plugin-dir ./speclite                 # 플러그인을 한 세션에만 붙여 써 보기
 ```
 
 - Node ESM 이고 내장 모듈만 쓴다. 설치 단계가 없다.
-- 항목 하나만 골라 돌리는 방법은 없다. selftest 는 임시 디렉터리에 픽스처 네 벌(`basic`·`edge`·`drift`·`imp`)을 만들어 `sync`를 돌리고 `checks` 배열을 한꺼번에 판정한다.
+- 항목 하나만 골라 돌리는 방법은 없다. selftest 는 임시 디렉터리에 픽스처 다섯 벌(`basic`·`edge`·`drift`·`imp`·`brief`)을 만들어 `sync`를 돌리고 `checks` 배열을 한꺼번에 판정한다.
 - 한 경우만 보려면 임시 디렉터리에 `specs/<날짜-슬러그>.md`와 근거가 가리킬 빈 파일을 만들고 두 번째 명령을 돌린 뒤, 생긴 `.claude/rules/speclite/*.md`와 `specs/INDEX.md`를 읽는다.
-- 생성기의 동작을 고치면 그 경우를 selftest 의 픽스처와 `checks`에 더한다. 항목 수는 README 의 설치 절(`24항목`)에도 적혀 있다.
+- 생성기의 동작을 고치면 그 경우를 selftest 의 픽스처와 `checks`에 더한다. 항목 수는 README 의 설치 절(`27항목`)에도 적혀 있다.
 
 ## 구조
 
 ```
 specs/YYYY-MM-DD-슬러그.md        정본. spec·note 스킬의 지시에 따라 모델이 쓴다
    │  scripts/sync.mjs            LLM 없음. 정규식으로 읽고 다시 만든다
-   ├─▶ .claude/rules/speclite/<같은 이름>.md   `paths` 프런트매터가 붙은 경로 한정 규칙
+   ├─▶ .claude/rules/speclite/<같은 이름>.md   `paths` 프런트매터가 붙은 경로 한정 규칙. 결론만 싣는다
+   ├─▶ .claude/rules/speclite/guide.md         규칙을 다루는 법 한 벌. `paths`는 모든 규칙의 합집합
    └─▶ specs/INDEX.md                          사람이 보는 원장
 ```
 
@@ -68,7 +69,10 @@ Claude Code 는 `paths`가 붙은 규칙을 그 파일을 읽거나 고치는 �
 - `MARK` 주석이 생성물 표식이다. `sync`는 규칙 디렉터리에서 `MARK`가 든 파일만 지운다 — 사람이 둔 규칙은 건드리지 않는다.
 - 멱등이다. `writeIfChanged`는 내용이 같으면 쓰지 않고, selftest 가 수정 시각으로 이를 확인한다.
 - `sync`는 export 된다. import 만으로는 아무것도 쓰지 않아야 한다(`isMain`).
-- `ruleText`가 내는 문장은 나중 세션의 컨텍스트에 그대로 들어가는 프롬프트다. 문안을 바꾸는 것은 동작을 바꾸는 것이다.
+- `ruleText`·`guideText`가 내는 문장은 나중 세션의 컨텍스트에 그대로 들어가는 프롬프트다. 문안을 바꾸는 것은 동작을 바꾸는 것이다.
+- 규칙은 목차다. `decisionHead`는 결정을 태그까지만, `openHead`는 남은 것을 항목과 근거의 첫 `파일:줄`까지만 남긴다. 근거·버린 대안·증상은 스펙에만 있다. 규칙은 파일을 열 때마다, 압축 뒤에는 다시 들어오므로 실린 글자가 되풀이되는 비용이다(README «왜 이 모양인가»의 마지막 행).
+- 모양을 알아보지 못한 줄은 자르지 않는다. 자르는 조건을 넓히면 `brief` 픽스처에 잘리면 안 되는 경우도 함께 더한다.
+- `guide.md`는 규칙이 하나라도 있는 동안만 두고, 반환값의 `rules` 수에는 넣지 않는다. `paths`가 모든 규칙의 합집합이라 어느 규칙이 뜨든 함께 뜬다는 데 기댄다(세션에서 재지 않았다).
 
 ### 스킬
 
